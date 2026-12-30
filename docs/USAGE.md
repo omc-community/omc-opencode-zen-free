@@ -180,7 +180,7 @@ Model ids are Zen's ids, lowercased for CPA routing. The plugin reads:
 
 The list is reused for one minute. A request for a model the last list did not
 have asks the list again, at most once a minute. The last good list is written to
-`<auth-dir>/.opencode-zen-free-models.json` and read back after a restart, so a
+`<auth-dir>/.opencode-zen-free-models.state` and read back after a restart, so a
 network hiccup at start-up does not fall back to the shipped bootstrap. The
 bootstrap list is only a first-run answer when Zen cannot be read at all.
 

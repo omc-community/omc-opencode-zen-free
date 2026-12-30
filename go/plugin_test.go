@@ -356,9 +356,9 @@ func TestTheLiveListCarriesTheMetadata(t *testing.T) {
 
 func TestTheLastGoodListOutlivesTheProcess(t *testing.T) {
 	resetPluginState()
+	t.Cleanup(resetPluginState)
 	dir := t.TempDir()
 	setAuthDir(dir)
-	defer setAuthDir("")
 	sender := testDiscovery().sender()
 	if _, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: testCredential()}, sender); err != nil {
 		t.Fatal(err)
@@ -390,6 +390,167 @@ func TestTheLastGoodListOutlivesTheProcess(t *testing.T) {
 	if strings.Join(ids, ",") != "big-pickle,brand-new-free,space-bunny-free" {
 		t.Fatalf("models after a restart = %v", ids)
 	}
+}
+
+func TestStoredModelsNeverCreateJSONFilesInAuthDir(t *testing.T) {
+	if strings.HasSuffix(strings.ToLower(modelsFileName), ".json") {
+		t.Fatalf("modelsFileName %q must not end in .json", modelsFileName)
+	}
+	resetPluginState()
+	t.Cleanup(resetPluginState)
+	dir := t.TempDir()
+	setAuthDir(dir)
+
+	sender := testDiscovery().sender()
+	if _, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: testCredential()}, sender); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundState := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(strings.ToLower(name), ".json") {
+			t.Fatalf("model cache persistence created a .json file in auth dir: %s", name)
+		}
+		if name == modelsFileName {
+			foundState = true
+		}
+	}
+	if !foundState {
+		t.Fatalf("expected %s in auth dir", modelsFileName)
+	}
+}
+
+func TestLegacyStoredModelsFileMigratesAndCleansUp(t *testing.T) {
+	t.Run("valid legacy json migrates to state file and deletes legacy json", func(t *testing.T) {
+		resetPluginState()
+		t.Cleanup(resetPluginState)
+		dir := t.TempDir()
+		setAuthDir(dir)
+
+		legacy := storedModels{
+			Version: 1,
+			SavedAt: time.Now().UTC().Truncate(time.Second),
+			Models: []zenModel{
+				{Key: "legacy-free", Name: "Legacy Free"},
+			},
+		}
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dir, legacyModelsFileName)
+		if err := os.WriteFile(legacyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		failed := discoveryReply{listingStatus: 503}.sender()
+		out, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: testCredential()}, failed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Models) != 1 || out.Models[0].ID != "legacy-free" {
+			t.Fatalf("models = %+v, want [legacy-free]", out.Models)
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("legacy %s still exists after migration (err=%v)", legacyModelsFileName, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, modelsFileName)); err != nil {
+			t.Fatalf("migrated %s missing: %v", modelsFileName, err)
+		}
+
+		// Clean reload must read from the migrated .state file.
+		resetPluginState()
+		setAuthDir(dir)
+		out, err = modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: testCredential()}, failed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Models) != 1 || out.Models[0].ID != "legacy-free" {
+			t.Fatalf("models after reload = %+v, want [legacy-free]", out.Models)
+		}
+	})
+
+	t.Run("corrupt legacy json is deleted without creating state file", func(t *testing.T) {
+		resetPluginState()
+		t.Cleanup(resetPluginState)
+		dir := t.TempDir()
+		setAuthDir(dir)
+
+		legacyPath := filepath.Join(dir, legacyModelsFileName)
+		if err := os.WriteFile(legacyPath, []byte("{broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ensureStoredModels()
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("corrupt legacy %s was not removed (err=%v)", legacyModelsFileName, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, modelsFileName)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s created from corrupt legacy file (err=%v)", modelsFileName, err)
+		}
+	})
+
+	t.Run("both state and legacy files keep fresher SavedAt and remove legacy json", func(t *testing.T) {
+		resetPluginState()
+		t.Cleanup(resetPluginState)
+		dir := t.TempDir()
+		setAuthDir(dir)
+
+		older := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+		newer := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+		stateRaw, _ := json.Marshal(storedModels{
+			Version: 1,
+			SavedAt: older,
+			Models:  []zenModel{{Key: "older-free", Name: "Older"}},
+		})
+		legacyRaw, _ := json.Marshal(storedModels{
+			Version: 1,
+			SavedAt: newer,
+			Models:  []zenModel{{Key: "newer-free", Name: "Newer"}},
+		})
+		if err := os.WriteFile(filepath.Join(dir, modelsFileName), stateRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dir, legacyModelsFileName)
+		if err := os.WriteFile(legacyPath, legacyRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		failed := discoveryReply{listingStatus: 503}.sender()
+		out, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: testCredential()}, failed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Models) != 1 || out.Models[0].ID != "newer-free" {
+			t.Fatalf("models = %+v, want [newer-free]", out.Models)
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("legacy %s still exists after merge (err=%v)", legacyModelsFileName, err)
+		}
+	})
+
+	t.Run("saveStoredModels removes leftover legacy json", func(t *testing.T) {
+		resetPluginState()
+		t.Cleanup(resetPluginState)
+		dir := t.TempDir()
+		setAuthDir(dir)
+
+		ensureStoredModels()
+		legacyPath := filepath.Join(dir, legacyModelsFileName)
+		if err := os.WriteFile(legacyPath, []byte(`{"version":1,"models":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		saveStoredModels(map[string]zenModel{"fresh-free": {Key: "fresh-free", Name: "Fresh"}})
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("saveStoredModels left legacy %s behind (err=%v)", legacyModelsFileName, err)
+		}
+	})
 }
 
 func TestModelsKeepTheLastListWhenZenCannotBeRead(t *testing.T) {
@@ -454,9 +615,9 @@ func TestModelsApplyTheContextFloor(t *testing.T) {
 
 func TestAStoredListOutranksTheShippedBootstrap(t *testing.T) {
 	resetPluginState()
+	t.Cleanup(resetPluginState)
 	dir := t.TempDir()
 	setAuthDir(dir)
-	defer setAuthDir("")
 	live := discoveryReply{listing: `{"data":[{"id":"beam-free","cost":{"text":{"input":{"price":0},"output":{"price":0}}},"api":{"chat-completions":{}}}]}`}
 	if _, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: testCredential()}, live.sender()); err != nil {
 		t.Fatal(err)
